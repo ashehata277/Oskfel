@@ -1,5 +1,13 @@
 const apply = false;
 
+let groupsFound = 0;
+let groupsSkipped = 0;
+let duplicatesSkipped = 0;
+let duplicatesReady = 0;
+let duplicatesRepaired = 0;
+
+printjson({ event: 'Started', database: db.getName(), apply });
+
 const duplicateGroups = db.getCollection('Jobs:Materials').aggregate(
   [
     { $match: { isDeleted: { $ne: true }, teamName: { $type: 'string', $ne: '' }, name: { $type: 'string' } } },
@@ -18,7 +26,8 @@ const duplicateGroups = db.getCollection('Jobs:Materials').aggregate(
 
 for (const group of duplicateGroups) {
   const teamName = group._id.teamName;
-  printjson(group._id);
+  groupsFound++;
+  printjson({ event: 'Duplicate group found', teamName, name: group._id.name, materials: group.count });
   let original = null;
   let originalCount = 0;
 
@@ -31,12 +40,15 @@ for (const group of duplicateGroups) {
   }
 
   if (originalCount !== 1) {
-    print('Skipped: cannot identify one original material.');
+    groupsSkipped++;
+    printjson({ event: 'Group skipped', teamName, name: group._id.name, codedMaterials: originalCount,
+      reason: 'Cannot identify one original material.' });
     continue;
   }
 
   if (!original.catalogue || !original.catalogue._id) {
-    print('Skipped: original material is ambiguous or has no catalogue.');
+    groupsSkipped++;
+    printjson({ event: 'Group skipped', teamName, originalId: original._id, reason: 'Original has no catalogue.' });
     continue;
   }
   const cost = Number(original.cost);
@@ -52,7 +64,9 @@ for (const group of duplicateGroups) {
     !Number.isFinite(original.hireRatePerWeek) ||
     Math.abs(original.hireRatePerWeek - expectedRate) > 0.000001
   ) {
-    print('Skipped: original material hire rate needs correction.');
+    groupsSkipped++;
+    printjson({ event: 'Group skipped', teamName, originalId: original._id, cost, weeks,
+      actualRate: original.hireRatePerWeek, expectedRate, reason: 'Original hire rate needs correction.' });
     continue;
   }
   for (const duplicate of group.materials) {
@@ -61,6 +75,7 @@ for (const group of duplicateGroups) {
     }
 
     let sameBusinessValues = true;
+    const differentFields = [];
     const lineFilter = { 'line.material._id': duplicate._id, 'line.material.teamName': teamName };
     for (const field of [
       'name',
@@ -82,13 +97,24 @@ for (const group of duplicateGroups) {
       const duplicateValue = EJSON.stringify(duplicate[field] ?? null);
       if (duplicateValue !== originalValue) {
         sameBusinessValues = false;
+        differentFields.push(field);
       }
     }
     if (!sameBusinessValues) {
-      printjson({ skipped: duplicate._id, reason: 'Business values differ from the original.' });
+      duplicatesSkipped++;
+      printjson({ event: 'Duplicate skipped', teamName, duplicateId: duplicate._id, originalId: original._id,
+        differentFields, reason: 'Business values differ from the original.' });
       continue;
     }
-    printjson({ teamName, duplicateId: duplicate._id, originalId: original._id, apply });
+    duplicatesReady++;
+    const pricedItems = db.getCollection('Jobs:Items').countDocuments({
+      teamName, 'pricedMaterials.material._id': duplicate._id
+    });
+    const extras = db.getCollection('Jobs:ItemExtras').countDocuments({
+      teamName, 'materialModifiers.material._id': duplicate._id
+    });
+    printjson({ event: 'Duplicate ready', teamName, duplicateId: duplicate._id, originalId: original._id,
+      stockCode: original.stockCode, pricedItems, extras, apply });
     if (!apply) {
       continue;
     }
@@ -109,8 +135,7 @@ for (const group of duplicateGroups) {
       if (!currentOriginal || !currentDuplicate) {
         throw new Error('Material changed since the audit.');
       }
-      printjson(
-        database.getCollection('Jobs:Items').updateMany(
+      const itemsResult = database.getCollection('Jobs:Items').updateMany(
           { teamName, 'pricedMaterials.material._id': duplicate._id },
           {
             $set: {
@@ -121,11 +146,9 @@ for (const group of duplicateGroups) {
             }
           },
           { arrayFilters: [lineFilter] }
-        )
       );
 
-      printjson(
-        database.getCollection('Jobs:ItemExtras').updateMany(
+      const extrasResult = database.getCollection('Jobs:ItemExtras').updateMany(
           { teamName, 'materialModifiers.material._id': duplicate._id },
           {
             $set: {
@@ -136,7 +159,6 @@ for (const group of duplicateGroups) {
             }
           },
           { arrayFilters: [lineFilter] }
-        )
       );
 
       const remainingItems = database.getCollection('Jobs:Items').countDocuments({
@@ -157,14 +179,23 @@ for (const group of duplicateGroups) {
         throw new Error('Duplicate material was not removed. Repair aborted.');
       }
       session.commitTransaction();
+      duplicatesRepaired++;
+      printjson({ event: 'Repair committed', teamName, duplicateId: duplicate._id, originalId: original._id,
+        itemsMatched: itemsResult.matchedCount, itemsModified: itemsResult.modifiedCount,
+        extrasMatched: extrasResult.matchedCount, extrasModified: extrasResult.modifiedCount,
+        deletedMaterials: deleteResult.deletedCount });
     } catch (error) {
+      printjson({ event: 'Repair failed', teamName, duplicateId: duplicate._id, originalId: original._id,
+        error: error.message, duplicatesRepaired });
       session.abortTransaction();
+      print('Current repair rolled back. Earlier committed repairs remain applied.');
       throw error;
     } finally {
       session.endSession();
     }
   }
 }
+printjson({ event: 'Finished', apply, groupsFound, groupsSkipped, duplicatesSkipped, duplicatesReady, duplicatesRepaired });
 if (!apply) {
   print('Preview only. Set apply=true to repair unambiguous pairs. Ambiguous groups are skipped.');
 }
