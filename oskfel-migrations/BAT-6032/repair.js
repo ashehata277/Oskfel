@@ -19,15 +19,33 @@ const duplicateGroups = db.getCollection('Jobs:Materials').aggregate(
 for (const group of duplicateGroups) {
   const teamName = group._id.teamName;
   printjson(group._id);
-  const originals = group.materials.filter(material => String(material.stockCode ?? '').trim());
-  const original = originals[0];
-  if (originals.length !== 1 || !original.catalogue?._id) {
+  let original = null;
+  let originalCount = 0;
+
+  for (const material of group.materials) {
+    const stockCode = String(material.stockCode ?? '').trim();
+    if (stockCode !== '') {
+      original = material;
+      originalCount++;
+    }
+  }
+
+  if (originalCount !== 1) {
+    print('Skipped: cannot identify one original material.');
+    continue;
+  }
+
+  if (!original.catalogue || !original.catalogue._id) {
     print('Skipped: original material is ambiguous or has no catalogue.');
     continue;
   }
   const cost = Number(original.cost);
   const weeks = Number(original.returnWeeks);
-  const expectedRate = cost > 0 && weeks > 0 ? cost / weeks : 0;
+  let expectedRate = 0;
+  if (cost > 0 && weeks > 0) {
+    expectedRate = cost / weeks;
+  }
+
   if (
     !Number.isFinite(cost) ||
     !Number.isFinite(weeks) ||
@@ -38,7 +56,10 @@ for (const group of duplicateGroups) {
     continue;
   }
   for (const duplicate of group.materials) {
-    if (String(duplicate._id) === String(original._id)) continue;
+    if (String(duplicate._id) === String(original._id)) {
+      continue;
+    }
+
     let sameBusinessValues = true;
     const lineFilter = { 'line.material._id': duplicate._id, 'line.material.teamName': teamName };
     for (const field of [
@@ -57,27 +78,35 @@ for (const group of duplicateGroups) {
       'orderMaterialId'
     ]) {
       lineFilter[`line.material.${field}`] = original[field] ?? null;
-      if (EJSON.stringify(duplicate[field] ?? null) !== EJSON.stringify(original[field] ?? null))
+      const originalValue = EJSON.stringify(original[field] ?? null);
+      const duplicateValue = EJSON.stringify(duplicate[field] ?? null);
+      if (duplicateValue !== originalValue) {
         sameBusinessValues = false;
+      }
     }
     if (!sameBusinessValues) {
       printjson({ skipped: duplicate._id, reason: 'Business values differ from the original.' });
       continue;
     }
     printjson({ teamName, duplicateId: duplicate._id, originalId: original._id, apply });
-    if (!apply) continue;
+    if (!apply) {
+      continue;
+    }
+
     const session = db.getMongo().startSession();
     try {
       session.startTransaction();
       const database = session.getDatabase(db.getName());
-      if (
-        !database
-          .getCollection('Jobs:Materials')
-          .findOne({ _id: original._id, $expr: { $eq: ['$$ROOT', { $literal: original }] } }) ||
-        !database
-          .getCollection('Jobs:Materials')
-          .findOne({ _id: duplicate._id, $expr: { $eq: ['$$ROOT', { $literal: duplicate }] } })
-      ) {
+      const currentOriginal = database.getCollection('Jobs:Materials').findOne({
+        _id: original._id,
+        $expr: { $eq: ['$$ROOT', { $literal: original }] }
+      });
+      const currentDuplicate = database.getCollection('Jobs:Materials').findOne({
+        _id: duplicate._id,
+        $expr: { $eq: ['$$ROOT', { $literal: duplicate }] }
+      });
+
+      if (!currentOriginal || !currentDuplicate) {
         throw new Error('Material changed since the audit.');
       }
       printjson(
@@ -110,13 +139,21 @@ for (const group of duplicateGroups) {
         )
       );
 
-      if (
-        database.getCollection('Jobs:Items').countDocuments({ 'pricedMaterials.material._id': duplicate._id }) ||
-        database.getCollection('Jobs:ItemExtras').countDocuments({ 'materialModifiers.material._id': duplicate._id })
-      ) {
+      const remainingItems = database.getCollection('Jobs:Items').countDocuments({
+        'pricedMaterials.material._id': duplicate._id
+      });
+      const remainingExtras = database.getCollection('Jobs:ItemExtras').countDocuments({
+        'materialModifiers.material._id': duplicate._id
+      });
+
+      if (remainingItems > 0 || remainingExtras > 0) {
         throw new Error('References remain in priced items or extras. Repair aborted.');
       }
-      if (database.getCollection('Jobs:Materials').deleteOne({ _id: duplicate._id, teamName }).deletedCount !== 1) {
+      const deleteResult = database.getCollection('Jobs:Materials').deleteOne({
+        _id: duplicate._id,
+        teamName: teamName
+      });
+      if (deleteResult.deletedCount !== 1) {
         throw new Error('Duplicate material was not removed. Repair aborted.');
       }
       session.commitTransaction();
@@ -128,4 +165,6 @@ for (const group of duplicateGroups) {
     }
   }
 }
-if (!apply) print('Preview only. Set apply=true to repair unambiguous pairs. Ambiguous groups are skipped.');
+if (!apply) {
+  print('Preview only. Set apply=true to repair unambiguous pairs. Ambiguous groups are skipped.');
+}
