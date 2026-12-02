@@ -3,7 +3,6 @@ const apply = false;
 const duplicateGroups = db.getCollection('Jobs:Materials').aggregate(
   [
     { $match: { isDeleted: { $ne: true }, teamName: { $type: 'string', $ne: '' }, name: { $type: 'string' } } },
-    { $sort: { teamName: 1, name: 1, _id: 1 } },
     {
       $group: {
         _id: { teamName: '$teamName', name: { $toLower: { $trim: { input: '$name' } } } },
@@ -17,22 +16,12 @@ const duplicateGroups = db.getCollection('Jobs:Materials').aggregate(
   { allowDiskUse: true }
 );
 
-let candidateGroups = 0;
-let repairablePairs = 0;
-let repairedPairs = 0;
-for (const group of duplicateGroups.toArray()) {
-  candidateGroups++;
-  printjson(group);
+for (const group of duplicateGroups) {
   const teamName = group._id.teamName;
-  let original = null;
-  let codedMaterials = 0;
-  for (const material of group.materials) {
-    if (String(material.stockCode ?? '').trim()) {
-      original = material;
-      codedMaterials++;
-    }
-  }
-  if (codedMaterials !== 1 || !original.catalogue?._id) {
+  printjson(group._id);
+  const originals = group.materials.filter(material => String(material.stockCode ?? '').trim());
+  const original = originals[0];
+  if (originals.length !== 1 || !original.catalogue?._id) {
     print('Skipped: original material is ambiguous or has no catalogue.');
     continue;
   }
@@ -75,7 +64,6 @@ for (const group of duplicateGroups.toArray()) {
       printjson({ skipped: duplicate._id, reason: 'Business values differ from the original.' });
       continue;
     }
-    repairablePairs++;
     printjson({ teamName, duplicateId: duplicate._id, originalId: original._id, apply });
     if (!apply) continue;
     const session = db.getMongo().startSession();
@@ -92,17 +80,6 @@ for (const group of duplicateGroups.toArray()) {
       ) {
         throw new Error('Material changed since the audit.');
       }
-      printjson({
-        duplicate,
-        original,
-        pricedItems: database
-          .getCollection('Jobs:Items')
-          .countDocuments({ teamName, 'pricedMaterials.material._id': duplicate._id }),
-        extras: database
-          .getCollection('Jobs:ItemExtras')
-          .countDocuments({ teamName, 'materialModifiers.material._id': duplicate._id })
-      });
-
       printjson(
         database.getCollection('Jobs:Items').updateMany(
           { teamName, 'pricedMaterials.material._id': duplicate._id },
@@ -143,7 +120,6 @@ for (const group of duplicateGroups.toArray()) {
         throw new Error('Duplicate material was not removed. Repair aborted.');
       }
       session.commitTransaction();
-      repairedPairs++;
     } catch (error) {
       session.abortTransaction();
       throw error;
@@ -152,5 +128,4 @@ for (const group of duplicateGroups.toArray()) {
     }
   }
 }
-printjson({ candidateGroups, repairablePairs, repairedPairs, apply });
 if (!apply) print('Preview only. Set apply=true to repair unambiguous pairs. Ambiguous groups are skipped.');
