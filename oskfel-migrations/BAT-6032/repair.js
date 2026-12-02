@@ -24,7 +24,7 @@ const duplicateGroups = db.getCollection('Jobs:Materials').aggregate(
   { allowDiskUse: true }
 );
 
-for (const group of duplicateGroups) {
+for (const group of duplicateGroups.toArray()) {
   const teamName = group._id.teamName;
   groupsFound++;
   printjson({ event: 'Duplicate group found', teamName, name: group._id.name, materials: group.count });
