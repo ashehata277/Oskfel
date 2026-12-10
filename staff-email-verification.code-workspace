@@ -1,0 +1,29 @@
+{
+  "folders": [
+    {
+      "name": "ResourcesService",
+      "path": "ResourcesService",
+    },
+    {
+      "name": "Gateway",
+      "path": "Gateway",
+    },
+    {
+      "name": "Frontend",
+      "path": "Frontend",
+    },
+    {
+      "path": "ProjectService",
+    },
+    {
+      "path": "oskfel-migrations",
+    },
+    {
+      "name": "Implementation plans",
+      "path": "docs/plans",
+    },
+  ],
+  "settings": {
+    "scm.alwaysShowRepositories": true,
+  },
+}
