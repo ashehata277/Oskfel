@@ -26,7 +26,7 @@ Before relying on wiring or declaring a migration complete, run `git status --sh
   `mat-datepicker`s in `inspection/steps/hands/date-entry/` therefore do not get team "today" or `TeamDate`s from
   Material; their values go through the kit's helpers instead. Register the adapter before relying on it.
 - `teamTimeReadyGuard` exists in `shared/time/settings/` but is not on any route yet.
-- Settings come from `getGatewayUrlForService('teamsettings')` in `src/app/shared/app-settings.service.ts`;
+- Settings come from `GET teamsettings/time` (`getGatewayUrlForService('teamsettings')` in `src/app/shared/app-settings.service.ts` plus `/time`; Gateway permission `intowork.permissions.get`, so every team member can read it, unlike the full `GET teamsettings` which needs `intowork.project.write`);
   `src/app/shared/team-settings.ts` and `team-settings.service.ts` are the app's older team-settings copy, not the
   time source.
 - No Syncfusion date components today; the `toSyncfusion` helpers are in the kit for parity.

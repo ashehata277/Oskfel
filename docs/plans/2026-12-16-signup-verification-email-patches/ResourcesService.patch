@@ -1,0 +1,748 @@
+diff --git a/Intowork.Resources.API.Test/Controllers/AuthControllerTests.cs b/Intowork.Resources.API.Test/Controllers/AuthControllerTests.cs
+index 0c6f9b4..4d9e5ed 100644
+--- a/Intowork.Resources.API.Test/Controllers/AuthControllerTests.cs
++++ b/Intowork.Resources.API.Test/Controllers/AuthControllerTests.cs
+@@ -1,4 +1,5 @@
+ using Intowork.Resources.API.Controllers;
++using Intowork.Resources.API.CQRS.Commands;
+ using Intowork.Resources.API.CQRS.Queries;
+ using Intowork.Resources.API.Models.Auth;
+ using Intowork.Resources.Core.CQRS.Commands;
+@@ -61,6 +62,39 @@ public class AuthControllerTests
+     private static Team CreateActiveTeam(string teamName = "team-1", bool isActive = true, string adminEmail = "admin@test.com")
+         => new Team { TeamName = teamName, IsActive = isActive, TeamAdminEmail = adminEmail };
+ 
++    #region SignUpCode
++
++    [Theory]
++    [InlineData(SignUpCodeOutcome.Accepted, 200)]
++    [InlineData(SignUpCodeOutcome.Invalid, 409)]
++    [InlineData(SignUpCodeOutcome.Throttled, 409)]
++    [InlineData(SignUpCodeOutcome.Unavailable, 409)]
++    public async Task SignUpCode_MapsEachOutcome(SignUpCodeOutcome outcome, int status)
++    {
++        _mediatorMock
++            .Setup(m => m.Send(new SendSignUpCodeCommand("user@test.com", "123456", "nb-NO"), It.IsAny<CancellationToken>()))
++            .ReturnsAsync(outcome);
++
++        var result = await BuildController().SignUpCode(
++            new SignUpCodeRequest { Email = "user@test.com", Code = "123456", Language = "nb-NO" }, CancellationToken.None);
++
++        var response = Assert.IsAssignableFrom<ObjectResult>(result);
++        Assert.Equal(status, response.StatusCode);
++        if (status == 200) return;
++        var error = Assert.IsType<PolicyErrorResponse>(response.Value);
++        Assert.Equal(409, error.Status);
++        Assert.Contains("kode", error.UserMessage);
++    }
++
++    [Fact]
++    public void SignUpCode_RequiresAuthentication()
++    {
++        Assert.NotEmpty(typeof(AuthController).GetMethod(nameof(AuthController.SignUpCode))!
++            .GetCustomAttributes(typeof(Microsoft.AspNetCore.Authorization.AuthorizeAttribute), true));
++    }
++
++    #endregion
++
+     #region BeforeToken
+ 
+     [Fact]
+diff --git a/Intowork.Resources.API.Test/Controllers/PolicyErrorsAttributeTests.cs b/Intowork.Resources.API.Test/Controllers/PolicyErrorsAttributeTests.cs
+new file mode 100644
+index 0000000..9bf6ccc
+--- /dev/null
++++ b/Intowork.Resources.API.Test/Controllers/PolicyErrorsAttributeTests.cs
+@@ -0,0 +1,63 @@
++using System.Reflection;
++using Intowork.Resources.API.Auth;
++using Intowork.Resources.API.Controllers;
++using Intowork.Resources.API.Models.Auth;
++using Microsoft.AspNetCore.Http;
++using Microsoft.AspNetCore.Mvc;
++using Microsoft.AspNetCore.Mvc.Abstractions;
++using Microsoft.AspNetCore.Mvc.Filters;
++using Microsoft.AspNetCore.Routing;
++using Xunit;
++
++namespace Intowork.Resources.API.Test.Controllers;
++
++public class PolicyErrorsAttributeTests
++{
++    private static IActionResult Run(IActionResult result, string query)
++    {
++        var http = new DefaultHttpContext();
++        http.Request.QueryString = new QueryString(query);
++        var context = new ResultExecutingContext(new ActionContext(http, new RouteData(), new ActionDescriptor()), [], result, new object());
++        new PolicyErrorsAttribute().OnResultExecuting(context);
++        return context.Result;
++    }
++
++    [Theory]
++    [InlineData(200)]
++    [InlineData(400)]
++    public void Block_Becomes409_ForTheCustomPolicy(int status)
++    {
++        var result = Run(new ObjectResult(new BlockResponse("No match")) { StatusCode = status }, "?source=policy");
++
++        var conflict = Assert.IsType<ConflictObjectResult>(result);
++        Assert.Equal(new PolicyErrorResponse("No match"), conflict.Value);
++        Assert.Equal(409, Assert.IsType<PolicyErrorResponse>(conflict.Value).Status);
++    }
++
++    [Theory]
++    [InlineData("")]
++    [InlineData("?source=other")]
++    public void Block_IsUnchanged_WithoutTheSource(string query)
++    {
++        var block = new OkObjectResult(new BlockResponse("No match"));
++
++        Assert.Same(block, Run(block, query));
++    }
++
++    [Fact]
++    public void Continue_IsUnchanged_ForTheCustomPolicy()
++    {
++        var result = new OkObjectResult(new ContinueResponse());
++
++        Assert.Same(result, Run(result, "?source=policy"));
++    }
++
++    [Theory]
++    [InlineData(nameof(AuthController.AfterIdentityProvider))]
++    [InlineData(nameof(AuthController.BeforeCreateUser))]
++    [InlineData(nameof(AuthController.BeforeToken))]
++    public void EveryPolicyCall_UsesTheAttribute(string action)
++    {
++        Assert.NotNull(typeof(AuthController).GetMethod(action)!.GetCustomAttribute<PolicyErrorsAttribute>());
++    }
++}
+diff --git a/Intowork.Resources.API.Test/Handlers/SendSignUpCodeHandlerTests.cs b/Intowork.Resources.API.Test/Handlers/SendSignUpCodeHandlerTests.cs
+new file mode 100644
+index 0000000..681edf6
+--- /dev/null
++++ b/Intowork.Resources.API.Test/Handlers/SendSignUpCodeHandlerTests.cs
+@@ -0,0 +1,189 @@
++using Intowork.Common.Logging;
++using Intowork.Resources.API.CQRS.Commands;
++using Intowork.Resources.API.CQRS.Handlers;
++using Intowork.Resources.API.CQRS.Queries;
++using Intowork.Resources.API.Test.Support;
++using Intowork.Resources.Core.Data.Models;
++using Intowork.Resources.Core.Services.EmailChange;
++using MediatR;
++using Microsoft.Extensions.Caching.Memory;
++using Microsoft.Extensions.Logging;
++using MongoDB.Bson;
++using Moq;
++using Xunit;
++
++namespace Intowork.Resources.API.Test.Handlers;
++
++public class SendSignUpCodeHandlerTests
++{
++    private const string Email = "sam@example.com";
++    private static readonly DateTime Now = new(2026, 12, 16, 10, 0, 0, DateTimeKind.Utc);
++
++    private readonly Mock<IMediator> _mediator = new();
++    private readonly Mock<IEmailService> _emails = new();
++    private readonly Mock<ILogger<SendSignUpCodeHandler>> _logger = new();
++    private readonly SendSignUpCodeHandler _handler;
++
++    public SendSignUpCodeHandlerTests()
++    {
++        _emails.SetupGet(e => e.IsConfigured).Returns(true);
++        _handler = new SendSignUpCodeHandler(_mediator.Object, _emails.Object, new MemoryCache(new MemoryCacheOptions()),
++            TestClocks.At(TestClocks.London, Now), _logger.Object);
++    }
++
++    private static StaffMember Staff(string team, bool active = true, bool archived = false)
++    {
++        var staff = new StaffMember();
++        void Set(string name, object value) => typeof(StaffMember).GetProperty(name)!.SetValue(staff, value);
++        Set(nameof(StaffMember.TeamName), team);
++        Set(nameof(StaffMember.Email), Email);
++        Set(nameof(StaffMember.FirstName), "Sam");
++        Set(nameof(StaffMember.Active), active);
++        Set(nameof(StaffMember.Archived), archived);
++        Set(nameof(StaffMember.StaffMemberId), ObjectId.GenerateNewId());
++        return staff;
++    }
++
++    private void GivenStaff(params StaffMember[] staff) =>
++        _mediator.Setup(m => m.Send(It.Is<GetStaffByEmailQuery>(q => q.Email == Email), It.IsAny<CancellationToken>()))
++            .ReturnsAsync([.. staff]);
++
++    private void GivenTeam(string name, bool active, string admin = "admin@example.com") =>
++        _mediator.Setup(m => m.Send(It.Is<GetTeamSettingsQuery>(q => q.TeamName == name), It.IsAny<CancellationToken>()))
++            .ReturnsAsync(new Team { TeamName = name, IsActive = active, TeamAdminEmail = admin });
++
++    private Task<SignUpCodeOutcome> Send(string email = Email, string code = "123456", string language = "en-GB") =>
++        _handler.Handle(new SendSignUpCodeCommand(email, code, language), CancellationToken.None);
++
++    private void VerifySent(string team, Times times) =>
++        _emails.Verify(e => e.SendEmailAsync(Email, It.IsAny<string>(), It.IsAny<string>(), team,
++            It.IsAny<CancellationToken>(), "SignUpVerification", Now.AddMinutes(10)), times);
++
++    private void VerifyNothingSent() => Assert.DoesNotContain(_emails.Invocations, i => i.Method.Name.StartsWith("Send"));
++
++    [Fact]
++    public async Task SendsToTheStaffMember_InTheirLanguage_WithTenMinuteExpiry()
++    {
++        GivenStaff(Staff("alpha"));
++        GivenTeam("alpha", true);
++
++        Assert.Equal(SignUpCodeOutcome.Accepted, await Send(language: "nb-NO"));
++
++        _emails.Verify(e => e.SendEmailAsync(Email, "Din registreringskode for Baton",
++            It.Is<string>(body => body.Contains("123456")),
++            "alpha", It.IsAny<CancellationToken>(), "SignUpVerification", Now.AddMinutes(10)), Times.Once);
++    }
++
++    [Fact]
++    public async Task UsesTheFirstActiveTeam_WhenAnEarlierTeamIsInactive()
++    {
++        GivenStaff(Staff("charlie"), Staff("alpha"), Staff("bravo"));
++        GivenTeam("alpha", false);
++        GivenTeam("bravo", true);
++        GivenTeam("charlie", true);
++
++        Assert.Equal(SignUpCodeOutcome.Accepted, await Send());
++
++        VerifySent("bravo", Times.Once());
++    }
++
++    [Fact]
++    public async Task TeamAdministrator_CanSignUpToTheirInactiveTeam()
++    {
++        GivenStaff(Staff("alpha"));
++        GivenTeam("alpha", false, "SAM@example.com");
++
++        Assert.Equal(SignUpCodeOutcome.Accepted, await Send());
++
++        VerifySent("alpha", Times.Once());
++    }
++
++    [Fact]
++    public async Task NoStaffRecord_ReturnsAcceptedAndSendsNothing()
++    {
++        GivenStaff();
++
++        Assert.Equal(SignUpCodeOutcome.Accepted, await Send());
++
++        VerifyNothingSent();
++        Assert.DoesNotContain(_logger.Invocations,
++            i => ((IEnumerable<KeyValuePair<string, object>>)i.Arguments[2]).Any(value => value.Value is SlackChannel));
++    }
++
++    [Fact]
++    public async Task ArchivedOrInactiveStaff_ReturnsAcceptedAndSendsNothing()
++    {
++        GivenStaff(Staff("alpha", active: false), Staff("bravo", archived: true));
++        GivenTeam("alpha", true);
++        GivenTeam("bravo", true);
++
++        Assert.Equal(SignUpCodeOutcome.Accepted, await Send());
++
++        VerifyNothingSent();
++    }
++
++    [Fact]
++    public async Task SixthRequestInFifteenMinutes_IsThrottled_IgnoringCaseAndSpaces()
++    {
++        GivenStaff(Staff("alpha"));
++        GivenTeam("alpha", true);
++        for (var i = 0; i < 5; i++)
++            Assert.Equal(SignUpCodeOutcome.Accepted, await Send(i % 2 == 0 ? " SAM@Example.com " : Email));
++
++        Assert.Equal(SignUpCodeOutcome.Throttled, await Send());
++
++        VerifySent("alpha", Times.Exactly(5));
++    }
++
++    [Fact]
++    public async Task UnknownEmails_ShareTheSameLimit()
++    {
++        GivenStaff();
++        for (var i = 0; i < 5; i++) await Send();
++
++        Assert.Equal(SignUpCodeOutcome.Throttled, await Send());
++    }
++
++    [Theory]
++    [InlineData("", "123456")]
++    [InlineData(null, "123456")]
++    [InlineData("not-an-email", "123456")]
++    [InlineData(Email, "")]
++    [InlineData(Email, null)]
++    [InlineData(Email, "abc")]
++    [InlineData(Email, "12345")]
++    [InlineData(Email, "1234567")]
++    [InlineData(Email, "12a456")]
++    [InlineData(Email, "123456\n")]
++    [InlineData(Email, "١٢٣٤٥٦")]
++    public async Task InvalidEmailOrCode_IsRejected(string email, string code)
++    {
++        Assert.Equal(SignUpCodeOutcome.Invalid, await Send(email, code));
++
++        VerifyNothingSent();
++    }
++
++    [Fact]
++    public async Task PublishFailure_ReturnsUnavailable_AndNeverLogsTheCode()
++    {
++        GivenStaff(Staff("alpha"));
++        GivenTeam("alpha", true);
++        _emails.Setup(e => e.SendEmailAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(),
++                It.IsAny<CancellationToken>(), It.IsAny<string>(), It.IsAny<DateTime?>()))
++            .ThrowsAsync(new InvalidOperationException("bus is down"));
++
++        Assert.Equal(SignUpCodeOutcome.Unavailable, await Send());
++
++        Assert.Contains(_logger.Invocations, i => (LogLevel)i.Arguments[0] == LogLevel.Error);
++        Assert.DoesNotContain(_logger.Invocations, i => i.Arguments[2].ToString()!.Contains("123456"));
++    }
++
++    [Fact]
++    public async Task EmailNotConfigured_ReturnsUnavailable_EvenForAnUnknownEmail()
++    {
++        GivenStaff();
++        _emails.SetupGet(e => e.IsConfigured).Returns(false);
++
++        Assert.Equal(SignUpCodeOutcome.Unavailable, await Send());
++    }
++}
+diff --git a/Intowork.Resources.API/Auth/PolicyErrorsAttribute.cs b/Intowork.Resources.API/Auth/PolicyErrorsAttribute.cs
+new file mode 100644
+index 0000000..9189eca
+--- /dev/null
++++ b/Intowork.Resources.API/Auth/PolicyErrorsAttribute.cs
+@@ -0,0 +1,18 @@
++using Intowork.Resources.API.Models.Auth;
++using Microsoft.AspNetCore.Mvc;
++using Microsoft.AspNetCore.Mvc.Filters;
++
++namespace Intowork.Resources.API.Auth
++{
++    public sealed class PolicyErrorsAttribute : ResultFilterAttribute
++    {
++        public override void OnResultExecuting(ResultExecutingContext context)
++        {
++            if (context.HttpContext.Request.Query["source"] == "policy" &&
++                context.Result is ObjectResult { Value: BlockResponse block })
++            {
++                context.Result = new ConflictObjectResult(new PolicyErrorResponse(block.UserMessage));
++            }
++        }
++    }
++}
+diff --git a/Intowork.Resources.API/CQRS/Commands/SendSignUpCodeCommand.cs b/Intowork.Resources.API/CQRS/Commands/SendSignUpCodeCommand.cs
+new file mode 100644
+index 0000000..b871732
+--- /dev/null
++++ b/Intowork.Resources.API/CQRS/Commands/SendSignUpCodeCommand.cs
+@@ -0,0 +1,14 @@
++using MediatR;
++
++namespace Intowork.Resources.API.CQRS.Commands
++{
++    public enum SignUpCodeOutcome
++    {
++        Accepted,
++        Invalid,
++        Throttled,
++        Unavailable
++    }
++
++    public record SendSignUpCodeCommand(string Email, string Code, string Language) : IRequest<SignUpCodeOutcome>;
++}
+diff --git a/Intowork.Resources.API/CQRS/Handlers/SendSignUpCodeHandler.cs b/Intowork.Resources.API/CQRS/Handlers/SendSignUpCodeHandler.cs
+new file mode 100644
+index 0000000..5b22a2f
+--- /dev/null
++++ b/Intowork.Resources.API/CQRS/Handlers/SendSignUpCodeHandler.cs
+@@ -0,0 +1,104 @@
++using System;
++using System.Linq;
++using System.Text.RegularExpressions;
++using System.Threading;
++using System.Threading.Tasks;
++using Intowork.Common.Logging;
++using Intowork.Common.Time.Clock;
++using Intowork.Resources.API.CQRS.Commands;
++using Intowork.Resources.API.CQRS.Queries;
++using Intowork.Resources.Core.Data.Models;
++using Intowork.Resources.Core.Localization;
++using Intowork.Resources.Core.Services.EmailChange;
++using Intowork.Resources.Core.Services.SignUp;
++using MediatR;
++using Microsoft.Extensions.Caching.Memory;
++using Microsoft.Extensions.Logging;
++
++namespace Intowork.Resources.API.CQRS.Handlers
++{
++    public class SendSignUpCodeHandler(
++        IMediator mediator,
++        IEmailService emailService,
++        IMemoryCache cache,
++        IDateTimeProvider clock,
++        ILogger<SendSignUpCodeHandler> logger) : IRequestHandler<SendSignUpCodeCommand, SignUpCodeOutcome>
++    {
++        private const int MaxRequests = 5;
++        private static readonly TimeSpan RequestWindow = TimeSpan.FromMinutes(15);
++
++        private sealed class RequestCounter
++        {
++            private int _count;
++
++            public int Increment() => Interlocked.Increment(ref _count);
++        }
++
++        public async Task<SignUpCodeOutcome> Handle(SendSignUpCodeCommand request, CancellationToken token)
++        {
++            if (!StaffEmailRules.TryNormalizeEmail(request.Email, out var email) ||
++                !Regex.IsMatch(request.Code ?? string.Empty, @"\A[0-9]{6}\z"))
++            {
++                return SignUpCodeOutcome.Invalid;
++            }
++
++            if (IsThrottled(email))
++            {
++                return SignUpCodeOutcome.Throttled;
++            }
++
++            try
++            {
++                if (!emailService.IsConfigured)
++                {
++                    logger.LogError("SignUpCode: email delivery is not configured, {Channel}", SlackChannel.Support);
++                    return SignUpCodeOutcome.Unavailable;
++                }
++
++                var staff = await FindStaffMemberAsync(email, token);
++                if (staff is null)
++                {
++                    logger.LogInformation("SignUpCode: no active staff record for {Email}, nothing sent", email);
++                    return SignUpCodeOutcome.Accepted;
++                }
++
++                var culture = SupportedLanguages.CultureFor(request.Language);
++                var content = await SignUpEmails.CodeAsync(staff.FirstName, request.Code, culture, token);
++                await emailService.SendEmailAsync(email, content.Subject, content.HtmlBody, staff.TeamName,
++                    token, SignUpEmails.DeliveryType, clock.UtcNow + SignUpEmails.CodeLifetime);
++                return SignUpCodeOutcome.Accepted;
++            }
++            catch (Exception ex) when (!token.IsCancellationRequested)
++            {
++                logger.LogError(ex, "SignUpCode: could not send a code to {Email}, {Channel}", email, SlackChannel.Support);
++                return SignUpCodeOutcome.Unavailable;
++            }
++        }
++
++        private bool IsThrottled(string email)
++        {
++            var counter = cache.GetOrCreate("signup-code:" + email, entry =>
++            {
++                entry.AbsoluteExpirationRelativeToNow = RequestWindow;
++                return new RequestCounter();
++            });
++            return counter.Increment() > MaxRequests;
++        }
++
++        private async Task<StaffMember> FindStaffMemberAsync(string email, CancellationToken token)
++        {
++            var staff = await mediator.Send(new GetStaffByEmailQuery(email), token) ?? [];
++            foreach (var member in staff.Where(s => s.Active && !s.Archived).OrderBy(s => s.TeamName, StringComparer.Ordinal))
++            {
++                var team = await mediator.Send(new GetTeamSettingsQuery(member.TeamName), token);
++                if (team is not null &&
++                    (team.IsActive || string.Equals(team.TeamAdminEmail, email, StringComparison.OrdinalIgnoreCase)))
++                {
++                    return member;
++                }
++            }
++
++            return null;
++        }
++    }
++}
+diff --git a/Intowork.Resources.API/Controllers/AuthController.cs b/Intowork.Resources.API/Controllers/AuthController.cs
+index 349b198..c6de94d 100644
+--- a/Intowork.Resources.API/Controllers/AuthController.cs
++++ b/Intowork.Resources.API/Controllers/AuthController.cs
+@@ -1,5 +1,7 @@
+ using DnsClient.Internal;
+ using Intowork.Common.Logging;
++using Intowork.Resources.API.Auth;
++using Intowork.Resources.API.CQRS.Commands;
+ using Intowork.Resources.API.CQRS.Queries;
+ using Intowork.Resources.API.Models.Auth;
+ using Intowork.Resources.Core.CQRS.Commands;
+@@ -40,6 +42,7 @@ namespace Intowork.Resources.API.Controllers
+         // collect user attributes. This step is not invoked if a user is registering with a local account.
+         [HttpPost("afteridp")]
+         [Authorize]
++        [PolicyErrors]
+         public async Task<IActionResult> AfterIdentityProvider(AfterIdentityProviderRequest request, CancellationToken token)
+         {
+             if (string.IsNullOrEmpty(request.Email))
+@@ -72,10 +75,30 @@ namespace Intowork.Resources.API.Controllers
+             return Ok(response);
+         }
+ 
++        [HttpPost("signupcode")]
++        [Authorize]
++        public async Task<IActionResult> SignUpCode(SignUpCodeRequest request, CancellationToken token)
++        {
++            var outcome = await _mediator.Send(new SendSignUpCodeCommand(request.Email, request.Code, request.Language), token);
++            if (outcome == SignUpCodeOutcome.Accepted)
++            {
++                return Ok(new { });
++            }
++
++            var message = outcome switch
++            {
++                SignUpCodeOutcome.Invalid => AuthText.SignUpCodeInvalid,
++                SignUpCodeOutcome.Throttled => AuthText.SignUpCodeThrottled,
++                _ => AuthText.SignUpCodeUnavailable
++            };
++            return Conflict(new PolicyErrorResponse(message.Render(SupportedLanguages.CultureFor(request.Language))));
++        }
++
+         // An API connector at this step in the sign-up process is invoked after the attribute collection page,
+         // if one is included. This step is always invoked before a user account is created.
+         [HttpPost("beforecreateuser")]
+         [Authorize]
++        [PolicyErrors]
+         public async Task<IActionResult> BeforeCreateUser(BeforeCreateUserRequest request, CancellationToken token)
+         {
+             _logger.LogInformation($"beforecreateuser:Request Email {request.Email}, NewUser: {request.NewUser}, ObjectId:{request.ObjectId}, DisplayName:{request.DisplayName}, GivenName: {request.GivenName}, Surname: {request.Surname}");
+@@ -114,6 +137,7 @@ namespace Intowork.Resources.API.Controllers
+         // Invoked when a token is about to be issued during sign-ins and sign-ups
+         [HttpPost("beforetoken")]
+         [Authorize]
++        [PolicyErrors]
+         public async Task<IActionResult> BeforeToken(BeforeCreateUserRequest request, CancellationToken token)
+         {
+             //var extraFieldKeys = request.ExtraFields != null ? string.Join(", ", request.ExtraFields.Keys) : "(none)";
+diff --git a/Intowork.Resources.API/Extensions/ResourcesServiceCollectionExtensions.cs b/Intowork.Resources.API/Extensions/ResourcesServiceCollectionExtensions.cs
+index 7ce2bce..bf2adb5 100644
+--- a/Intowork.Resources.API/Extensions/ResourcesServiceCollectionExtensions.cs
++++ b/Intowork.Resources.API/Extensions/ResourcesServiceCollectionExtensions.cs
+@@ -75,6 +75,7 @@ public static class ResourcesServiceCollectionExtensions
+         services.AddTransient<IWorkerDocumentAttachmentValidator, WorkerDocumentAttachmentValidator>();
+         services.AddTransient<IB2CGraphService, B2CGraphService>();
+         services.AddTransient<IEmailService, EmailService>();
++        services.AddMemoryCache();
+         services.AddTransient<IEmailChangeCodeService, EmailChangeCodeService>();
+         services.AddTransient<IEmailChangeNotifier, EmailChangeNotifier>();
+         services.AddTransient<IStaffEmailChangeApplier, StaffEmailChangeApplier>();
+diff --git a/Intowork.Resources.API/Models/Auth/PolicyErrorResponse.cs b/Intowork.Resources.API/Models/Auth/PolicyErrorResponse.cs
+new file mode 100644
+index 0000000..cce68a9
+--- /dev/null
++++ b/Intowork.Resources.API/Models/Auth/PolicyErrorResponse.cs
+@@ -0,0 +1,9 @@
++using Microsoft.AspNetCore.Http;
++
++namespace Intowork.Resources.API.Models.Auth;
++
++public record PolicyErrorResponse(string UserMessage)
++{
++    public string Version => "1.0.0";
++    public int Status => StatusCodes.Status409Conflict;
++}
+diff --git a/Intowork.Resources.API/Models/Auth/SignUpCodeRequest.cs b/Intowork.Resources.API/Models/Auth/SignUpCodeRequest.cs
+new file mode 100644
+index 0000000..f403684
+--- /dev/null
++++ b/Intowork.Resources.API/Models/Auth/SignUpCodeRequest.cs
+@@ -0,0 +1,8 @@
++namespace Intowork.Resources.API.Models.Auth;
++
++public class SignUpCodeRequest
++{
++    public string Email { get; set; }
++    public string Code { get; set; }
++    public string Language { get; set; }
++}
+diff --git a/Intowork.Resources.Core.Test/SignUp/SignUpEmailsTests.cs b/Intowork.Resources.Core.Test/SignUp/SignUpEmailsTests.cs
+new file mode 100644
+index 0000000..0251d86
+--- /dev/null
++++ b/Intowork.Resources.Core.Test/SignUp/SignUpEmailsTests.cs
+@@ -0,0 +1,46 @@
++using System.Globalization;
++using Intowork.Resources.Core.Data.Models;
++using Intowork.Resources.Core.Localization;
++using Intowork.Resources.Core.Services.EmailChange;
++using Intowork.Resources.Core.Services.SignUp;
++
++namespace Intowork.Resources.Core.Test.SignUp
++{
++    public class SignUpEmailsTests
++    {
++        private static readonly CultureInfo English = SupportedLanguages.EnglishCulture;
++        private static readonly CultureInfo Norwegian = CultureInfo.GetCultureInfo("nb-NO");
++
++        [Fact]
++        public async Task CodeAsync_RendersCodeAndLeavesOnlyTeamPlaceholders()
++        {
++            var email = await SignUpEmails.CodeAsync("Sam", "123456", English, CancellationToken.None);
++
++            Assert.Equal("Your Baton sign-up code", email.Subject);
++            Assert.Contains("123456", email.HtmlBody);
++            Assert.Contains("cid:baton@baton.build", email.HtmlBody);
++            Assert.Contains("10 minutes", email.HtmlBody);
++            Assert.Contains("Hi Sam,", email.HtmlBody);
++            Assert.DoesNotContain("{{", EmailService.UpdateBodyWithTeam(email.HtmlBody, new Team()));
++        }
++
++        [Fact]
++        public async Task CodeAsync_UsesNorwegian()
++        {
++            var email = await SignUpEmails.CodeAsync("Kari", "123456", Norwegian, CancellationToken.None);
++
++            Assert.Equal("Din registreringskode for Baton", email.Subject);
++            Assert.Contains("lang=\"nb-NO\"", email.HtmlBody);
++            Assert.Contains("10 minutter", email.HtmlBody);
++        }
++
++        [Fact]
++        public async Task CodeAsync_EncodesTheName()
++        {
++            var email = await SignUpEmails.CodeAsync("<b>x</b>", "123456", English, CancellationToken.None);
++
++            Assert.DoesNotContain("<b>x</b>", email.HtmlBody);
++            Assert.Contains("&lt;b&gt;x&lt;/b&gt;", email.HtmlBody);
++        }
++    }
++}
+diff --git a/Intowork.Resources.Core/EmailTemplates/staff-signup-code-inline.html b/Intowork.Resources.Core/EmailTemplates/staff-signup-code-inline.html
+new file mode 100644
+index 0000000..ef9b2ae
+--- /dev/null
++++ b/Intowork.Resources.Core/EmailTemplates/staff-signup-code-inline.html
+@@ -0,0 +1,24 @@
++<!doctype html>
++<html lang="{{EMAIL_LANGUAGE}}">
++<head>
++  <meta charset="utf-8">
++  <meta name="viewport" content="width=device-width, initial-scale=1">
++  <title>{{t:Email.Body.SignUpTitle}}</title>
++</head>
++<body style="margin:0;padding:24px 10px;background:#eff4f9;color:#344861;font:16px/1.6 Arial,sans-serif;">
++  <table role="presentation" width="100%" align="center" style="max-width:600px;margin:auto;background:#ffffff;border-spacing:0;border-radius:16px;">
++    <tr><td style="padding:24px 28px;border-bottom:1px solid #e5edf4;">
++      <img src="cid:baton@baton.build" alt="Baton" width="114" height="30" style="display:block;">
++    </td></tr>
++    <tr><td style="padding:26px 28px 10px;overflow-wrap:anywhere;">
++      <h1 style="margin:0 0 22px;font:700 24px/1.3 Arial,sans-serif;color:#0c375e;">{{t:Email.Body.SignUpTitle}}</h1>
++      <p style="margin: 0 0 16px; line-height: 1.6;">{{t:Email.Body.Greeting}}</p>
++      <p style="margin: 0 0 16px; padding:20px 12px;background:#eaf5ff;color:#0c375e;border-radius:12px;text-align:center;">{{t:Email.Body.SignUpInstructions}}</p>
++      <p style="margin: 0 0 16px; line-height: 1.6;">{{t:Email.Body.SignUpConfirm}}</p>
++      <p style="margin: 0 0 16px; line-height: 1.6;">{{t:Email.Body.SignUpUnexpected}}</p>
++      </td></tr>
++    <tr><td style="padding:20px 28px;border-top:1px solid #e5edf4;color:#506582;font-size:14px;"><p style="margin:0;">{{t:Email.Body.Regards}}<br>{{TEAM_SIGNATURE_NAME}}<br>{{TEAM_WEBSITE}}</p>
++    </td></tr>
++  </table>
++</body>
++</html>
+diff --git a/Intowork.Resources.Core/Localization/CommonText.cs b/Intowork.Resources.Core/Localization/CommonText.cs
+index f546b7d..13babfa 100644
+--- a/Intowork.Resources.Core/Localization/CommonText.cs
++++ b/Intowork.Resources.Core/Localization/CommonText.cs
+@@ -81,6 +81,9 @@ namespace Intowork.Resources.Core.Localization
+         public static readonly LocalizedText TeamNotActive = LocalizedText.Of("Auth.TeamNotActive");
+         public static readonly LocalizedText StaffMemberIdRequired = LocalizedText.Of("Auth.StaffMemberIdRequired");
+         public static readonly LocalizedText ExternalUserIdRequired = LocalizedText.Of("Auth.ExternalUserIdRequired");
++        public static readonly LocalizedText SignUpCodeInvalid = LocalizedText.Of("Auth.SignUpCodeInvalid");
++        public static readonly LocalizedText SignUpCodeThrottled = LocalizedText.Of("Auth.SignUpCodeThrottled");
++        public static readonly LocalizedText SignUpCodeUnavailable = LocalizedText.Of("Auth.SignUpCodeUnavailable");
+ 
+         public static LocalizedText NoUserFound(string email) => LocalizedText.Of("Auth.NoUserFound", email);
+         public static LocalizedText NoActiveUserFound(string email) => LocalizedText.Of("Auth.NoActiveUserFound", email);
+diff --git a/Intowork.Resources.Core/Localization/ResourcesText.nb-NO.resx b/Intowork.Resources.Core/Localization/ResourcesText.nb-NO.resx
+index b0641fb..fe9f2b9 100644
+--- a/Intowork.Resources.Core/Localization/ResourcesText.nb-NO.resx
++++ b/Intowork.Resources.Core/Localization/ResourcesText.nb-NO.resx
+@@ -137,4 +137,12 @@
+   <data name="Email.Body.ForcedTitle" xml:space="preserve"><value>Administrator har endret e-postadressen for Baton</value></data>
+   <data name="Email.Body.ForcedDetails" xml:space="preserve"><value>{{REQUESTED_BY_NAME}} hos {{TEAM_DISPLAY_NAME}} har endret e-postadressen du logger på Baton med fra {{OLD_EMAIL}} til {{NEW_EMAIL}}. Passordet ditt er ikke endret.</value></data>
+   <data name="Email.Body.ForcedUnexpected" xml:space="preserve"><value>Hvis dette er feil, kontakt administratoren din med en gang.</value></data>
++  <data name="Auth.SignUpCodeInvalid" xml:space="preserve"><value>Vi kunne ikke sende en bekreftelseskode til denne e-postadressen. Kontroller den og prøv igjen.</value></data>
++  <data name="Auth.SignUpCodeThrottled" xml:space="preserve"><value>Det er bedt om for mange bekreftelseskoder. Vent 15 minutter og prøv igjen.</value></data>
++  <data name="Auth.SignUpCodeUnavailable" xml:space="preserve"><value>Vi kunne ikke sende bekreftelseskoden din akkurat nå. Prøv igjen om noen minutter.</value></data>
++  <data name="Email.SignUpCodeSubject" xml:space="preserve"><value>Din registreringskode for Baton</value></data>
++  <data name="Email.Body.SignUpTitle" xml:space="preserve"><value>Fullfør registreringen i Baton</value></data>
++  <data name="Email.Body.SignUpInstructions" xml:space="preserve"><value>Bekreftelseskoden din er gyldig i 10 minutter. {{VERIFICATION_CODE}}</value></data>
++  <data name="Email.Body.SignUpConfirm" xml:space="preserve"><value>Skriv inn denne koden på registreringssiden for Baton.</value></data>
++  <data name="Email.Body.SignUpUnexpected" xml:space="preserve"><value>Hvis du ikke ba om denne koden, kan du ignorere denne e-posten. Ikke del koden med noen.</value></data>
+ </root>
+diff --git a/Intowork.Resources.Core/Localization/ResourcesText.resx b/Intowork.Resources.Core/Localization/ResourcesText.resx
+index 7837a28..f9cd178 100644
+--- a/Intowork.Resources.Core/Localization/ResourcesText.resx
++++ b/Intowork.Resources.Core/Localization/ResourcesText.resx
+@@ -137,4 +137,12 @@
+   <data name="Email.Body.ForcedTitle" xml:space="preserve"><value>Baton administrator email change</value></data>
+   <data name="Email.Body.ForcedDetails" xml:space="preserve"><value>{{REQUESTED_BY_NAME}} at {{TEAM_DISPLAY_NAME}} changed your Baton sign-in email from {{OLD_EMAIL}} to {{NEW_EMAIL}}. Your password has not changed.</value></data>
+   <data name="Email.Body.ForcedUnexpected" xml:space="preserve"><value>If this is wrong, contact your administrator straight away.</value></data>
++  <data name="Auth.SignUpCodeInvalid" xml:space="preserve"><value>We could not send a verification code to this email address. Check it and try again.</value></data>
++  <data name="Auth.SignUpCodeThrottled" xml:space="preserve"><value>Too many verification codes were requested. Wait 15 minutes and try again.</value></data>
++  <data name="Auth.SignUpCodeUnavailable" xml:space="preserve"><value>We could not send your verification code right now. Please try again in a few minutes.</value></data>
++  <data name="Email.SignUpCodeSubject" xml:space="preserve"><value>Your Baton sign-up code</value></data>
++  <data name="Email.Body.SignUpTitle" xml:space="preserve"><value>Finish signing up to Baton</value></data>
++  <data name="Email.Body.SignUpInstructions" xml:space="preserve"><value>Your verification code is valid for 10 minutes. {{VERIFICATION_CODE}}</value></data>
++  <data name="Email.Body.SignUpConfirm" xml:space="preserve"><value>Enter this code on the Baton sign-up page.</value></data>
++  <data name="Email.Body.SignUpUnexpected" xml:space="preserve"><value>If you did not ask for this code, ignore this email. Do not share the code with anyone.</value></data>
+ </root>
+diff --git a/Intowork.Resources.Core/Services/EmailChange/EmailChangeEmails.cs b/Intowork.Resources.Core/Services/EmailChange/EmailChangeEmails.cs
+index e322bc9..5d5e5ae 100644
+--- a/Intowork.Resources.Core/Services/EmailChange/EmailChangeEmails.cs
++++ b/Intowork.Resources.Core/Services/EmailChange/EmailChangeEmails.cs
+@@ -46,7 +46,7 @@ namespace Intowork.Resources.Core.Services.EmailChange
+                 ("OLD_EMAIL", oldEmail),
+                 ("NEW_EMAIL", newEmail));
+ 
+-        private static async Task<EmailContent> LoadAsync(string filename, string subjectKey, CancellationToken token, CultureInfo culture,
++        internal static async Task<EmailContent> LoadAsync(string filename, string subjectKey, CancellationToken token, CultureInfo culture,
+             params (string Placeholder, string Value)[] values)
+         {
+             var path = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "EmailTemplates", filename);
+diff --git a/Intowork.Resources.Core/Services/SignUp/SignUpEmails.cs b/Intowork.Resources.Core/Services/SignUp/SignUpEmails.cs
+new file mode 100644
+index 0000000..3c17a10
+--- /dev/null
++++ b/Intowork.Resources.Core/Services/SignUp/SignUpEmails.cs
+@@ -0,0 +1,19 @@
++using System;
++using System.Globalization;
++using System.Threading;
++using System.Threading.Tasks;
++using Intowork.Resources.Core.Services.EmailChange;
++
++namespace Intowork.Resources.Core.Services.SignUp
++{
++    public static class SignUpEmails
++    {
++        public const string DeliveryType = "SignUpVerification";
++        public static readonly TimeSpan CodeLifetime = TimeSpan.FromMinutes(10);
++
++        public static Task<EmailContent> CodeAsync(string staffFirstName, string code, CultureInfo culture, CancellationToken token) =>
++            EmailChangeEmails.LoadAsync("staff-signup-code-inline.html", "Email.SignUpCodeSubject", token, culture,
++                ("STAFF_FIRST_NAME", staffFirstName),
++                ("VERIFICATION_CODE", code));
++    }
++}
+diff --git a/helm/resources/values.yaml b/helm/resources/values.yaml
+index 2b8bca6..2d39f92 100644
+--- a/helm/resources/values.yaml
++++ b/helm/resources/values.yaml
+@@ -145,6 +145,7 @@ ingress:
+     route.post.api-auth-afteridp: intowork.anon
+     route.post.api-auth-beforecreateuser: intowork.anon
+     route.post.api-auth-beforetoken: intowork.anon
++    route.post.api-auth-signupcode: intowork.anon
+ 
+     # Team membership self-service - every authenticated user (mirrors permissions /my route)
+     route.get.api-auth-teams-my: intowork.permissions.get

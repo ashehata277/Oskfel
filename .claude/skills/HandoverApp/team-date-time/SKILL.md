@@ -28,7 +28,7 @@ Before relying on wiring or declaring a migration complete, run `git status --sh
   adapter before relying on it.
 - `teamTimeReadyGuard` exists in `shared/time/settings/` but is not on any route yet; if a screen needs the zone at
   first render, add it to that route.
-- Settings come from `getGatewayUrlForService('teamsettings')` in `src/app/shared/app-settings.service.ts`.
+- Settings come from `GET teamsettings/time` (`getGatewayUrlForService('teamsettings')` in `src/app/shared/app-settings.service.ts` plus `/time`; Gateway permission `intowork.permissions.get`, so every team member can read it, unlike the full `GET teamsettings` which needs `intowork.project.write`).
 - No Syncfusion date components today; the `toSyncfusion` helpers are in the kit for parity.
 - `check:dates` baseline: 1 deliberate `new Date(...)` call.
 - Examples: `src/app/handover/handover.ts` (`teamDate(...)` in the model constructor),
