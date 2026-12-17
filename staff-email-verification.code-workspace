@@ -16,6 +16,24 @@
       "path": "ProjectService",
     },
     {
+      "path": "ActiveWorkService",
+    },
+    {
+      "path": "AttendanceService",
+    },
+    {
+      "path": "MaterialsService",
+    },
+    {
+      "path": "HandoverService",
+    },
+    {
+      "path": "InspectionsService",
+    },
+    {
+      "path": "NotificationService",
+    },
+    {
       "path": "oskfel-migrations",
     },
     {

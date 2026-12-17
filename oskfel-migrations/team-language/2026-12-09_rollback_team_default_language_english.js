@@ -3,7 +3,6 @@ const backupCollection = "Jobs:TeamDefaultLanguageBackups";
 const runId = "";
 const mode = "dry-run";
 const confirmDatabase = "";
-const redisKeyPrefix = null;
 
 const modes = ["dry-run", "rollback"];
 
@@ -37,7 +36,6 @@ const restoreOf = (hadField, field, previousValue) =>
   hadField ? { $set: { [field]: previousValue } } : { $unset: { [field]: "" } };
 
 const counts = { backups: 0, restored: 0, skippedChangedSince: 0 };
-const restoredProjectTeams = [];
 
 db.getCollection(backupCollection)
   .find({ runId })
@@ -64,18 +62,7 @@ db.getCollection(backupCollection)
       return;
     }
     counts.restored++;
-    if (backup.collection === "Jobs:Teams") {
-      restoredProjectTeams.push(backup.teamName);
-    }
   });
 
 print(`${counts.backups} backed-up values; restored ${counts.restored}, skipped ${counts.skippedChangedSince}`);
 
-if (applying) {
-  print(`ProjectService team cache keys to invalidate (${restoredProjectTeams.length}):`);
-  if (redisKeyPrefix === null) {
-    print('  set redisKeyPrefix to the environment\'s AzureRedis:Prefix (use "" when it is empty) to list the exact keys');
-  } else {
-    restoredProjectTeams.forEach((teamName) => print(`  UNLINK ${JSON.stringify(`${redisKeyPrefix}${String(teamName).trim().toLowerCase()}`)}`));
-  }
-}

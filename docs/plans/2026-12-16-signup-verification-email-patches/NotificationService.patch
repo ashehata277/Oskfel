@@ -1,0 +1,364 @@
+diff --git a/Intowork.NotificationService.API.Tests/Auth/CombinedConfigurationManagerTests.cs b/Intowork.NotificationService.API.Tests/Auth/CombinedConfigurationManagerTests.cs
+new file mode 100644
+index 0000000..a52c1ad
+--- /dev/null
++++ b/Intowork.NotificationService.API.Tests/Auth/CombinedConfigurationManagerTests.cs
+@@ -0,0 +1,218 @@
++using System;
++using System.Collections.Generic;
++using System.Linq;
++using System.Net;
++using System.Net.Http;
++using System.Security.Claims;
++using System.Security.Cryptography;
++using System.Text.Json;
++using System.Threading;
++using System.Threading.Tasks;
++using Intowork.NotificationService.API.Auth;
++using Intowork.NotificationService.API.Extensions;
++using Microsoft.AspNetCore.Authentication.JwtBearer;
++using Microsoft.AspNetCore.Builder;
++using Microsoft.AspNetCore.Hosting;
++using Microsoft.AspNetCore.TestHost;
++using Microsoft.Extensions.Configuration;
++using Microsoft.Extensions.DependencyInjection;
++using Microsoft.Extensions.Logging.Abstractions;
++using Microsoft.Identity.Web;
++using Microsoft.IdentityModel.JsonWebTokens;
++using Microsoft.IdentityModel.Protocols;
++using Microsoft.IdentityModel.Protocols.OpenIdConnect;
++using Microsoft.IdentityModel.Tokens;
++using Moq;
++using Xunit;
++
++namespace Intowork.NotificationService.API.Tests.Auth;
++
++public class CombinedConfigurationManagerTests
++{
++    private const string ClientId = "11111111-1111-1111-1111-111111111111";
++    private const string Tenant = "22222222-2222-2222-2222-222222222222";
++    private const string Issuer = "https://baton.b2clogin.com/" + Tenant + "/v2.0/";
++    private const string OldPolicy = "B2C_1_old";
++    private const string NewPolicy = "B2C_1A_NEW";
++
++    private static readonly RsaSecurityKey OldKey = Key("old");
++    private static readonly RsaSecurityKey NewKey = Key("new");
++    private static readonly RsaSecurityKey UnknownKey = Key("unknown");
++
++    private static RsaSecurityKey Key(string id) => new(RSA.Create(2048)) { KeyId = id };
++
++    private static Mock<IConfigurationManager<OpenIdConnectConfiguration>> Manager(params SecurityKey[] keys)
++    {
++        var configuration = new OpenIdConnectConfiguration { Issuer = Issuer };
++        foreach (var key in keys) configuration.SigningKeys.Add(key);
++        var manager = new Mock<IConfigurationManager<OpenIdConnectConfiguration>>();
++        manager.Setup(m => m.GetConfigurationAsync(It.IsAny<CancellationToken>())).ReturnsAsync(configuration);
++        return manager;
++    }
++
++    private static CombinedConfigurationManager Combine(Mock<IConfigurationManager<OpenIdConnectConfiguration>> primary,
++        Mock<IConfigurationManager<OpenIdConnectConfiguration>> additional) =>
++        new(primary.Object, additional.Object, () => Environment.TickCount64, NullLogger<CombinedConfigurationManager>.Instance);
++
++    [Fact]
++    public async Task ReturnsSigningKeysFromBothPolicies()
++    {
++        var combined = await Combine(Manager(OldKey), Manager(NewKey)).GetConfigurationAsync(CancellationToken.None);
++
++        Assert.Equal(["old", "new"], combined.SigningKeys.Select(key => key.KeyId));
++        Assert.Equal(Issuer, combined.Issuer);
++    }
++
++    [Fact]
++    public async Task AdditionalPolicyUnavailable_StillReturnsThePrimary()
++    {
++        var additional = Manager();
++        additional.Setup(m => m.GetConfigurationAsync(It.IsAny<CancellationToken>())).ThrowsAsync(new InvalidOperationException());
++
++        var combined = await Combine(Manager(OldKey), additional).GetConfigurationAsync(CancellationToken.None);
++
++        Assert.Equal(["old"], combined.SigningKeys.Select(key => key.KeyId));
++    }
++
++    [Fact]
++    public async Task AdditionalPolicyUnavailable_IsRetriedOnlyAfterAMinute()
++    {
++        var elapsed = 0L;
++        var additional = Manager(NewKey);
++        additional.SetupSequence(m => m.GetConfigurationAsync(It.IsAny<CancellationToken>()))
++            .ThrowsAsync(new InvalidOperationException())
++            .ReturnsAsync(await Manager(NewKey).Object.GetConfigurationAsync(CancellationToken.None));
++        var manager = new CombinedConfigurationManager(Manager(OldKey).Object, additional.Object, () => elapsed,
++            NullLogger<CombinedConfigurationManager>.Instance);
++
++        for (var i = 0; i < 5; i++)
++            Assert.Single((await manager.GetConfigurationAsync(CancellationToken.None)).SigningKeys);
++        additional.Verify(m => m.GetConfigurationAsync(It.IsAny<CancellationToken>()), Times.Once);
++
++        elapsed += 61_000;
++        Assert.Equal(2, (await manager.GetConfigurationAsync(CancellationToken.None)).SigningKeys.Count);
++    }
++
++    [Fact]
++    public async Task AdditionalPolicyHanging_DoesNotHoldUpSignIn()
++    {
++        var additional = Manager();
++        additional.Setup(m => m.GetConfigurationAsync(It.IsAny<CancellationToken>()))
++            .Returns(new TaskCompletionSource<OpenIdConnectConfiguration>().Task);
++
++        var combined = await Combine(Manager(OldKey), additional).GetConfigurationAsync(CancellationToken.None)
++            .WaitAsync(TimeSpan.FromSeconds(10));
++
++        Assert.Equal(["old"], combined.SigningKeys.Select(key => key.KeyId));
++    }
++
++    [Fact]
++    public async Task DoesNotAddDuplicateKeysOnRepeatedCalls()
++    {
++        var primary = Manager(OldKey);
++        var manager = Combine(primary, Manager(OldKey, NewKey));
++
++        await manager.GetConfigurationAsync(CancellationToken.None);
++        var combined = await manager.GetConfigurationAsync(CancellationToken.None);
++
++        Assert.Equal(["old", "new"], combined.SigningKeys.Select(key => key.KeyId));
++        Assert.Single((await primary.Object.GetConfigurationAsync(CancellationToken.None)).SigningKeys);
++    }
++
++    [Fact]
++    public void RequestRefresh_RefreshesBoth()
++    {
++        var primary = Manager();
++        var additional = Manager();
++
++        Combine(primary, additional).RequestRefresh();
++
++        primary.Verify(m => m.RequestRefresh(), Times.Once);
++        additional.Verify(m => m.RequestRefresh(), Times.Once);
++    }
++
++    [Fact]
++    public async Task TokensSignedByEitherPolicy_AreAccepted_AndAnUnknownKeyIsRejected()
++    {
++        Assert.Equal(HttpStatusCode.OK, await CallAsync(OldKey, OldPolicy, NewPolicy));
++        Assert.Equal(HttpStatusCode.OK, await CallAsync(NewKey, NewPolicy, NewPolicy));
++        Assert.Equal(HttpStatusCode.Unauthorized, await CallAsync(UnknownKey, NewPolicy, NewPolicy));
++    }
++
++    [Fact]
++    public async Task TheNewPolicy_StillChecksAudienceIssuerAndExpiry()
++    {
++        Assert.Equal(HttpStatusCode.Unauthorized, await CallAsync(NewKey, NewPolicy, NewPolicy, audience: "someone-else"));
++        Assert.Equal(HttpStatusCode.Unauthorized, await CallAsync(NewKey, NewPolicy, NewPolicy, issuer: "https://evil.example.com/" + Tenant + "/v2.0/"));
++        Assert.Equal(HttpStatusCode.Unauthorized, await CallAsync(NewKey, NewPolicy, NewPolicy, expires: DateTime.UtcNow.AddHours(-1)));
++    }
++
++    [Theory]
++    [InlineData(null)]
++    [InlineData("")]
++    public async Task WithoutAdditionalPolicy_AuthenticationIsUnchanged(string? additionalPolicy)
++    {
++        Assert.Equal(HttpStatusCode.OK, await CallAsync(OldKey, OldPolicy, additionalPolicy));
++        Assert.Equal(HttpStatusCode.Unauthorized, await CallAsync(NewKey, NewPolicy, additionalPolicy));
++    }
++
++    private static async Task<HttpStatusCode> CallAsync(SecurityKey key, string policy, string? additionalPolicy,
++        string audience = ClientId, string issuer = Issuer, DateTime? expires = null)
++    {
++        var builder = WebApplication.CreateBuilder();
++        builder.WebHost.UseTestServer();
++        builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
++        {
++            ["AzureAdB2C:Instance"] = "https://baton.b2clogin.com",
++            ["AzureAdB2C:Domain"] = "baton.onmicrosoft.com",
++            ["AzureAdB2C:ClientId"] = ClientId,
++            ["AzureAdB2C:Audience"] = ClientId,
++            ["AzureAdB2C:SignUpSignInPolicyId"] = OldPolicy,
++            ["AzureAdB2C:AdditionalPolicyId"] = additionalPolicy
++        });
++        builder.Services.AddAuthorization();
++        builder.Services.AddNotificationAuthentication(builder.Configuration);
++        builder.Services.Configure<JwtBearerOptions>(JwtBearerDefaults.AuthenticationScheme,
++            options => options.BackchannelHttpHandler = new FakeB2C());
++        builder.Services.Configure<AadIssuerValidatorOptions>(options => options.HttpClientName = "b2c");
++        builder.Services.AddHttpClient("b2c").ConfigurePrimaryHttpMessageHandler(() => new FakeB2C());
++
++        await using var app = builder.Build();
++        app.UseAuthentication();
++        app.UseAuthorization();
++        app.MapGet("/", () => "ok").RequireAuthorization();
++        await app.StartAsync();
++
++        var expiry = expires ?? DateTime.UtcNow.AddHours(1);
++        var token = new JsonWebTokenHandler().CreateToken(new SecurityTokenDescriptor
++        {
++            Subject = new ClaimsIdentity([new Claim("tfp", policy), new Claim("sub", "user"), new Claim("scp", "access")]),
++            Issuer = issuer,
++            Audience = audience,
++            NotBefore = expiry.AddHours(-2),
++            IssuedAt = expiry.AddHours(-2),
++            Expires = expiry,
++            SigningCredentials = new SigningCredentials(key, SecurityAlgorithms.RsaSha256)
++        });
++        using var client = app.GetTestClient();
++        client.DefaultRequestHeaders.Authorization = new("Bearer", token);
++        return (await client.GetAsync("/")).StatusCode;
++    }
++
++    private sealed class FakeB2C : HttpMessageHandler
++    {
++        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
++        {
++            var url = request.RequestUri!.ToString();
++            var key = url.Contains("/" + NewPolicy + "/", StringComparison.OrdinalIgnoreCase) ? NewKey
++                : url.Contains("/" + OldPolicy + "/", StringComparison.OrdinalIgnoreCase) ? OldKey : null;
++            if (key is null) return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
++
++            var parameters = key.Rsa.ExportParameters(false);
++            object body = url.EndsWith("/keys")
++                ? new { keys = new[] { new { kty = "RSA", use = "sig", kid = key.KeyId, n = Base64UrlEncoder.Encode(parameters.Modulus), e = Base64UrlEncoder.Encode(parameters.Exponent) } } }
++                : new { issuer = Issuer, jwks_uri = url.Replace("/.well-known/openid-configuration", "/keys") };
++            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(JsonSerializer.Serialize(body)) });
++        }
++    }
++}
+diff --git a/Intowork.NotificationService.API.Tests/Intowork.NotificationService.API.Tests.csproj b/Intowork.NotificationService.API.Tests/Intowork.NotificationService.API.Tests.csproj
+index 5e12db7..a72ea67 100644
+--- a/Intowork.NotificationService.API.Tests/Intowork.NotificationService.API.Tests.csproj
++++ b/Intowork.NotificationService.API.Tests/Intowork.NotificationService.API.Tests.csproj
+@@ -9,6 +9,7 @@
+ 
+   <ItemGroup>
+     <PackageReference Include="coverlet.collector" Version="6.0.4" />
++    <PackageReference Include="Microsoft.AspNetCore.TestHost" Version="10.0.9" />
+     <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="10.0.13" />
+     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
+     <PackageReference Include="Moq" Version="4.20.72" />
+diff --git a/Intowork.NotificationService.API/Auth/AdditionalPolicyExtensions.cs b/Intowork.NotificationService.API/Auth/AdditionalPolicyExtensions.cs
+new file mode 100644
+index 0000000..927957c
+--- /dev/null
++++ b/Intowork.NotificationService.API/Auth/AdditionalPolicyExtensions.cs
+@@ -0,0 +1,30 @@
++using Microsoft.AspNetCore.Authentication.JwtBearer;
++using Microsoft.Extensions.Configuration;
++using Microsoft.Extensions.DependencyInjection;
++using Microsoft.Extensions.Logging;
++using Microsoft.IdentityModel.Protocols;
++using Microsoft.IdentityModel.Protocols.OpenIdConnect;
++
++namespace Intowork.NotificationService.API.Auth;
++
++public static class AdditionalPolicyExtensions
++{
++    public static IServiceCollection AddAdditionalSignInPolicy(this IServiceCollection services, IConfiguration configuration)
++    {
++        var section = configuration.GetSection("AzureAdB2C");
++        var policy = section["AdditionalPolicyId"];
++        if (string.IsNullOrWhiteSpace(policy)) return services;
++
++        var metadataAddress = $"{section["Instance"]?.TrimEnd('/')}/{section["Domain"]}/{policy.Trim()}/v2.0/.well-known/openid-configuration";
++        services.AddOptions<JwtBearerOptions>(JwtBearerDefaults.AuthenticationScheme)
++            .PostConfigure<ILogger<CombinedConfigurationManager>>((options, logger) =>
++            {
++                var additional = new ConfigurationManager<OpenIdConnectConfiguration>(metadataAddress,
++                    new OpenIdConnectConfigurationRetriever(),
++                    new HttpDocumentRetriever(options.Backchannel) { RequireHttps = options.RequireHttpsMetadata });
++                options.ConfigurationManager = new CombinedConfigurationManager(options.ConfigurationManager!, additional, () => Environment.TickCount64, logger);
++            });
++
++        return services;
++    }
++}
+diff --git a/Intowork.NotificationService.API/Auth/CombinedConfigurationManager.cs b/Intowork.NotificationService.API/Auth/CombinedConfigurationManager.cs
+new file mode 100644
+index 0000000..216716f
+--- /dev/null
++++ b/Intowork.NotificationService.API/Auth/CombinedConfigurationManager.cs
+@@ -0,0 +1,49 @@
++using System;
++using System.Linq;
++using System.Threading;
++using System.Threading.Tasks;
++using Microsoft.Extensions.Logging;
++using Microsoft.IdentityModel.Protocols;
++using Microsoft.IdentityModel.Protocols.OpenIdConnect;
++
++namespace Intowork.NotificationService.API.Auth;
++
++public sealed class CombinedConfigurationManager(
++    IConfigurationManager<OpenIdConnectConfiguration> primary,
++    IConfigurationManager<OpenIdConnectConfiguration> additional,
++    Func<long> elapsedMilliseconds,
++    ILogger<CombinedConfigurationManager> logger) : IConfigurationManager<OpenIdConnectConfiguration>
++{
++    private static readonly TimeSpan MaxWait = TimeSpan.FromSeconds(3);
++    private static readonly TimeSpan RetryDelay = TimeSpan.FromMinutes(1);
++    private long _retryAtMilliseconds;
++
++    public async Task<OpenIdConnectConfiguration> GetConfigurationAsync(CancellationToken cancel)
++    {
++        var current = await primary.GetConfigurationAsync(cancel);
++        var retryAt = Interlocked.Read(ref _retryAtMilliseconds);
++        if (elapsedMilliseconds() < retryAt) return current;
++
++        try
++        {
++            var other = await additional.GetConfigurationAsync(cancel).WaitAsync(MaxWait, cancel);
++            var combined = new OpenIdConnectConfiguration { Issuer = current.Issuer };
++            foreach (var key in current.SigningKeys.Concat(other.SigningKeys).DistinctBy(key => (object)key.KeyId ?? key))
++                combined.SigningKeys.Add(key);
++            return combined;
++        }
++        catch (Exception ex) when (!cancel.IsCancellationRequested)
++        {
++            var nextRetry = elapsedMilliseconds() + (long)RetryDelay.TotalMilliseconds;
++            if (Interlocked.CompareExchange(ref _retryAtMilliseconds, nextRetry, retryAt) == retryAt)
++                logger.LogError(ex, "The additional sign-in policy is unavailable, so only tokens from the primary policy are accepted");
++            return current;
++        }
++    }
++
++    public void RequestRefresh()
++    {
++        primary.RequestRefresh();
++        additional.RequestRefresh();
++    }
++}
+diff --git a/Intowork.NotificationService.API/Extensions/NotificationAuthenticationExtensions.cs b/Intowork.NotificationService.API/Extensions/NotificationAuthenticationExtensions.cs
+index 7aa2371..f713749 100644
+--- a/Intowork.NotificationService.API/Extensions/NotificationAuthenticationExtensions.cs
++++ b/Intowork.NotificationService.API/Extensions/NotificationAuthenticationExtensions.cs
+@@ -28,6 +28,7 @@ public static class NotificationAuthenticationExtensions
+                     };
+                 },
+                 options => { configuration.Bind("AzureAdB2C", options); });
++        services.AddAdditionalSignInPolicy(configuration);
+ 
+ 
+         return services;
+diff --git a/helm/notificationservice/templates/deployment.yaml b/helm/notificationservice/templates/deployment.yaml
+index 121b071..a11b25e 100644
+--- a/helm/notificationservice/templates/deployment.yaml
++++ b/helm/notificationservice/templates/deployment.yaml
+@@ -106,6 +106,8 @@ spec:
+               value: {{ .Values.env.azureAdB2C.clientId | quote }}
+             - name: AzureAdB2C__SignUpSignInPolicyId
+               value: {{ .Values.env.azureAdB2C.signUpSignInPolicyId | quote }}
++            - name: AzureAdB2C__AdditionalPolicyId
++              value: {{ .Values.env.azureAdB2C.additionalPolicyId | default "" | quote }}
+             - name: AzureAdB2C__Audience
+               value: {{ .Values.env.azureAdB2C.audience | quote }}
+             - name: AzureAdB2C__CallbackPath
+diff --git a/helm/notificationservice/values.yaml b/helm/notificationservice/values.yaml
+index e1a91b5..4aff4b8 100644
+--- a/helm/notificationservice/values.yaml
++++ b/helm/notificationservice/values.yaml
+@@ -125,6 +125,7 @@ env:
+     domain:
+     clientId:
+     signUpSignInPolicyId:
++    additionalPolicyId:
+     audience:
+   notificationService:
+     enabled: true
